@@ -25,6 +25,7 @@ import json
 from error import error_manager
 from error.error_dictionary import UNKNOWN_ERROR_CODE
 from tasks.path_manager import find_path_between_songs, get_distance
+from tasks.path_manager import find_path_through_waypoints
 from tasks.ivf_manager import get_vector_by_id, find_nearest_neighbors_by_vector
 from config import (
     PATH_DEFAULT_LENGTH,
@@ -435,4 +436,148 @@ def find_path_endpoint():
             **error_manager.build(UNKNOWN_ERROR_CODE),
             "error": "An unexpected error occurred while finding the path.",
         }
+        return jsonify(body), 500
+
+
+@path_bp.route('/api/find_path_multi', methods=['POST'])
+def find_path_multi_endpoint():
+    """Find a path visiting an ordered list of waypoints (song/mood/anchor).
+
+    Expects JSON body: {"waypoints": [{"type": "song"|"mood"|"anchor", "id": <str>|"mood": <str>|"anchor": <int>}],
+    "max_steps": <int>, "path_fix_size": <bool>, "path_space": "audio"|"lyrics", "mood_pct": <int>, "steps_mode": "per_leg"|"total" }
+    """
+    try:
+        data = request.get_json(force=True)
+    except Exception:
+        return jsonify({"error": "Invalid JSON body."}), 400
+
+    if not data:
+        return jsonify({"error": "Empty request body."}), 400
+
+    waypoints = data.get('waypoints')
+    if not waypoints or not isinstance(waypoints, list) or len(waypoints) < 2:
+        return jsonify({"error": "Provide at least two waypoints in order."}), 400
+
+    mood_pct = int(data.get('mood_pct', 100))
+    max_steps = int(data.get('max_steps', PATH_DEFAULT_LENGTH))
+    steps_mode = data.get('steps_mode', 'per_leg')
+
+    # Resolve any song ids via server mapping
+    song_ids_to_resolve = [str(w.get('id')) for w in waypoints if w.get('type') == 'song' and w.get('id')]
+    try:
+        resolved_map = app_server_context.resolve_input_item_ids(song_ids_to_resolve)
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
+
+    # Resolve waypoints to concrete song ids
+    resolved_waypoint_song_ids = []
+    for idx, wp in enumerate(waypoints):
+        wtype = wp.get('type')
+        if wtype == 'song':
+            wid = str(wp.get('id'))
+            if wid in resolved_map:
+                wid = resolved_map.get(wid)
+            resolved_waypoint_song_ids.append(wid)
+            continue
+
+        # For mood/anchor resolution, prefer previous resolved song id, else try next song id
+        other_song = None
+        if resolved_waypoint_song_ids:
+            other_song = resolved_waypoint_song_ids[-1]
+        else:
+            # look ahead for next explicit song waypoint
+            for j in range(idx + 1, len(waypoints)):
+                if waypoints[j].get('type') == 'song' and waypoints[j].get('id'):
+                    other_song = str(waypoints[j].get('id'))
+                    break
+
+        if not other_song:
+            return jsonify({"error": "Mood/anchor waypoints must be adjacent to at least one explicit song waypoint."}), 400
+
+        if wtype == 'mood':
+            mood = wp.get('mood') or wp.get('id')
+            if mood not in VALID_MOODS:
+                return jsonify({"error": f"Invalid mood '{mood}' in waypoint."}), 400
+            resolved = _resolve_mood_to_song_id(mood, other_song, pct=mood_pct)
+            if not resolved:
+                return jsonify({"error": f"Could not resolve mood '{mood}' to a song."}), 404
+            resolved_waypoint_song_ids.append(resolved)
+        elif wtype == 'anchor':
+            anchor_id = wp.get('anchor') or wp.get('id')
+            resolved = _resolve_anchor_to_song_id(anchor_id, other_song, pct=mood_pct)
+            if not resolved:
+                return jsonify({"error": f"Could not resolve anchor '{anchor_id}' to a song."}), 404
+            resolved_waypoint_song_ids.append(resolved)
+        else:
+            return jsonify({"error": f"Unknown waypoint type '{wtype}'"}), 400
+
+    # Now we have an ordered list of song ids
+    if len(resolved_waypoint_song_ids) < 2:
+        return jsonify({"error": "Resolved waypoints do not contain at least two songs."}), 400
+
+    # path_fix_size parsing
+    pfs = data.get('path_fix_size')
+    if pfs is None:
+        path_fix_size = PATH_FIX_SIZE
+    else:
+        path_fix_size = bool(pfs)
+
+    path_space = (data.get('path_space') or 'audio').strip().lower()
+
+    try:
+        if path_space in ('lyrics', 'sem_grove', 'semgrove'):
+            from tasks.sem_grove_manager import (
+                is_sem_grove_cache_loaded,
+                get_sem_grove_item_ids,
+                get_sem_grove_vector_by_id,
+                find_sem_grove_neighbors_by_vector,
+                find_sem_grove_neighbors_by_id,
+            )
+
+            if not is_sem_grove_cache_loaded():
+                return jsonify({"error": "The Lyrics (SemGrove) index is not loaded yet."}), 404
+
+            sem_ids = get_sem_grove_item_ids()
+            # ensure all resolved waypoints exist in sem grove
+            for sid in resolved_waypoint_song_ids:
+                if sid not in sem_ids:
+                    return jsonify({"error": "One or more songs are not in the Lyrics index."}), 404
+
+            path, total_distance = find_path_through_waypoints(
+                resolved_waypoint_song_ids,
+                lreq=max_steps,
+                path_fix_size=path_fix_size,
+                steps_mode=steps_mode,
+                get_vector_fn=get_sem_grove_vector_by_id,
+                neighbors_fn=_server_scoped_neighbors(find_sem_grove_neighbors_by_vector),
+                neighbors_by_id_fn=_server_scoped_neighbors(find_sem_grove_neighbors_by_id),
+                metric='angular',
+            )
+        else:
+            path, total_distance = find_path_through_waypoints(
+                resolved_waypoint_song_ids,
+                lreq=max_steps,
+                path_fix_size=path_fix_size,
+                steps_mode=steps_mode,
+            )
+
+        if not path:
+            return jsonify({"error": "No path found for the given waypoints."}), 404
+
+        for song in path:
+            if 'embedding' in song:
+                del song['embedding']
+            if 'embedding_vector' in song and isinstance(song['embedding_vector'], np.ndarray):
+                song['embedding_vector'] = song['embedding_vector'].tolist()
+            else:
+                song['embedding_vector'] = []
+            song.setdefault('top_genre', top_stratified_genre(song.get('mood_vector')))
+
+        final_distance = float(total_distance) if total_distance is not None else 0.0
+        path = app_server_context.scope_results(path, None, id_key='item_id')
+        return jsonify({"path": path, "total_distance": final_distance})
+
+    except Exception:
+        logger.exception("Error finding multi-waypoint path")
+        body = {**error_manager.build(UNKNOWN_ERROR_CODE), "error": "Unexpected error."}
         return jsonify(body), 500

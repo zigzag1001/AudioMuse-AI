@@ -705,3 +705,94 @@ def find_path_between_songs(
         logger.info(f"Successfully generated path with exact requested length of {lreq}.")
 
     return final_path_details, total_path_distance
+
+
+def find_path_through_waypoints(
+    waypoint_song_ids,
+    lreq=PATH_DEFAULT_LENGTH,
+    path_fix_size=PATH_FIX_SIZE,
+    steps_mode='per_leg',
+    get_vector_fn=get_vector_by_id,
+    neighbors_fn=find_nearest_neighbors_by_vector,
+    neighbors_by_id_fn=find_nearest_neighbors_by_id,
+    metric=None,
+    dup_threshold_cosine=None,
+):
+    """Compose a multi-waypoint path by stitching per-leg paths.
+
+    waypoint_song_ids: ordered list of song ids to visit (length >= 2)
+    lreq: requested length (interpreted per-leg when steps_mode=='per_leg',
+          or total when steps_mode=='total').
+    steps_mode: 'per_leg' (default) or 'total' (evenly distribute across legs).
+
+    Returns: (final_path_details, total_distance)
+    """
+    if metric is None:
+        metric = PATH_DISTANCE_METRIC
+
+    if not waypoint_song_ids or len(waypoint_song_ids) < 2:
+        logger.error("Waypoints must contain at least two song ids.")
+        return None, 0.0
+
+    num_legs = len(waypoint_song_ids) - 1
+
+    # Determine per-leg requested lengths
+    per_leg_lengths = []
+    if steps_mode == 'total':
+        # Distribute total lreq across legs approximately evenly, ensuring
+        # each leg has at least 2 (start+end)
+        total = max(2 * num_legs, int(lreq))
+        base = total // num_legs
+        rem = total % num_legs
+        for i in range(num_legs):
+            per_leg_lengths.append(base + (1 if i < rem else 0))
+    else:
+        # per_leg: apply lreq to each leg independently
+        per_leg_lengths = [int(lreq) for _ in range(num_legs)]
+
+    stitched_ids = []
+    total_distance = 0.0
+
+    for i in range(num_legs):
+        a = waypoint_song_ids[i]
+        b = waypoint_song_ids[i + 1]
+        leg_len = per_leg_lengths[i]
+
+        try:
+            leg_path, leg_dist = find_path_between_songs(
+                a,
+                b,
+                lreq=leg_len,
+                path_fix_size=path_fix_size,
+                get_vector_fn=get_vector_fn,
+                neighbors_fn=neighbors_fn,
+                neighbors_by_id_fn=neighbors_by_id_fn,
+                metric=metric,
+                dup_threshold_cosine=dup_threshold_cosine,
+            )
+        except Exception:
+            logger.exception(f"Failed to compute leg from {a} to {b}")
+            return None, 0.0
+
+        if not leg_path:
+            logger.warning(f"No path found for leg {a}->{b}")
+            return None, 0.0
+
+        leg_ids = [s['item_id'] for s in leg_path]
+
+        # Stitch: avoid duplicating the boundary song between legs
+        if stitched_ids:
+            # If the last id equals the first of the new leg, drop the duplicate
+            if stitched_ids[-1] == leg_ids[0]:
+                stitched_ids.extend(leg_ids[1:])
+            else:
+                stitched_ids.extend(leg_ids)
+        else:
+            stitched_ids.extend(leg_ids)
+
+        total_distance += float(leg_dist) if leg_dist else 0.0
+
+    final_path_details = _create_path_from_ids(stitched_ids)
+    total_distance = _compute_total_distance(final_path_details, get_vector_fn, metric)
+
+    return final_path_details, total_distance

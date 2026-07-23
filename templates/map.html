@@ -1276,43 +1276,40 @@ function clearMapOverlays() {
             }
         };
 
-            // Song Path button: compute paths between selected songs (consecutive pairs)
+            // Song Path button: compute a single multi-waypoint path for selected songs
             document.getElementById('song-path-btn').onclick = async () => {
                 try {
                     const sel = (window._plotSelection || []).slice(0, 10); // cap at 10
                     if (!sel || sel.length < 2) { document.getElementById('map-status').textContent = 'Select at least 2 songs (max 10)'; return; }
-                    document.getElementById('map-status').textContent = 'Computing paths...';
-                    // For each consecutive pair, call /api/find_path?start_song_id=A&end_song_id=B&max_steps=25
-                    const allAppended = [];
-                    for (let i = 0; i < sel.length - 1; i++) {
-                        const a = sel[i];
-                        const b = sel[i+1];
-                        const params = new URLSearchParams({ start_song_id: a, end_song_id: b, max_steps: 25 });
-                        try {
-                            const resp = await fetch(`{{ url_for('path_bp.find_path_endpoint') }}?${params}`);
-                            if (!resp.ok) {
-                                const err = await resp.json().catch(() => ({}));
-                                console.warn('find_path failed for', a, b, err);
-                                continue;
-                            }
-                            const data = await resp.json();
-                            if (data && Array.isArray(data.path) && data.path.length > 0) {
-                                // append these songs to inspect list and selection
-                                appendSongsToSelectionPanel(data.path);
-                                // draw the path on the map (use a color per segment)
-                                const color = `rgba(${(i*50)%255}, ${(150 + i*30)%255}, ${(200 - i*20 + 255)%255}, 0.85)`;
-                                drawPathOnMap(data.path, color);
-                                allAppended.push(...data.path.map(p => p.item_id));
-                            }
-                        } catch (e) {
-                            console.warn('Error fetching path for pair', a, b, e);
+                    document.getElementById('map-status').textContent = 'Computing multi-waypoint path...';
+                    const waypoints = sel.map(id => ({ type: 'song', id: id }));
+                    const payload = { waypoints: waypoints, max_steps: 25, steps_mode: 'per_leg' };
+                    try {
+                        const resp = await fetch(`{{ url_for('path_bp.find_path_multi_endpoint') }}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+                        if (!resp.ok) {
+                            const err = await resp.json().catch(() => ({}));
+                            console.warn('find_path_multi failed', err);
+                            document.getElementById('map-status').textContent = `Path request failed (${resp.status})`;
+                            return;
                         }
+                        const data = await resp.json();
+                        if (data && Array.isArray(data.path) && data.path.length > 0) {
+                            appendSongsToSelectionPanel(data.path);
+                            // Draw the full path on the map in a single color
+                            const color = `rgba(60,160,220,0.9)`;
+                            drawPathOnMap(data.path, color);
+                            document.getElementById('map-status').textContent = `Appended ${data.path.length} songs from multi-waypoint path`;
+                        } else {
+                            document.getElementById('map-status').textContent = 'No path returned for selection';
+                        }
+                    } catch (e) {
+                        console.warn('Error fetching multi-waypoint path', e);
+                        document.getElementById('map-status').textContent = 'Failed to compute multi-waypoint path';
                     }
-                    document.getElementById('map-status').textContent = `Appended ${allAppended.length} songs from ${sel.length-1} paths`;
                     renderSelectionPanel();
                     updateSongPathButtonState();
                 } catch (e) {
-                    console.error('song-path failed', e);
+                    console.error('song-path multi failed', e);
                     document.getElementById('map-status').textContent = 'Failed to compute song paths';
                 }
             };
