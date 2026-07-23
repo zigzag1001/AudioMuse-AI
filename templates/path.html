@@ -1102,7 +1102,7 @@
 
                     const payload = { waypoints, max_steps: maxSteps, path_fix_size: pathFixSize, mood_pct: moodPct, steps_mode: 'per_leg', path_space: (startMode === 'lyrics' || endMode === 'lyrics') ? 'lyrics' : 'audio' };
 
-                    const response = await fetch(`{{ url_for('path_bp.find_path_multi') }}`, {
+                    const response = await fetch(`{{ url_for('path_bp.find_path_multi_endpoint') }}`, {
                         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
                     });
                     if (!response.ok) {
