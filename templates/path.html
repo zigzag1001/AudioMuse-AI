@@ -204,6 +204,11 @@
         </div>
         <button type="submit" class="btn btn-primary btn-block">Find Path</button>
     </form>
+    <div style="margin-top:8px; display:flex; gap:8px; align-items:center;">
+        <button id="add-waypoint-btn" type="button" class="btn btn-ghost">+ Add Waypoint</button>
+        <span style="color:var(--text-muted); font-size:0.9rem">Add intermediate songs between Start and End.</span>
+    </div>
+    <div id="intermediate-waypoints" style="margin-top:8px"></div>
 </section>
 
 <section id="results-container" class="hidden">
@@ -389,6 +394,50 @@
 
             setupAutocomplete(startSearchInput, startAutocompleteResults, startSongIdInput, startTitleDiv, startArtistDiv, startAlbumDiv);
             setupAutocomplete(endSearchInput, endAutocompleteResults, endSongIdInput, endTitleDiv, endArtistDiv, endAlbumDiv);
+
+            // Support dynamic intermediate waypoints (song-only for now)
+            const intermediateContainer = document.getElementById('intermediate-waypoints');
+            const addWaypointBtn = document.getElementById('add-waypoint-btn');
+            let waypointCounter = 0;
+
+            const createWaypointElement = () => {
+                waypointCounter += 1;
+                const idx = waypointCounter;
+                const wrapper = document.createElement('div');
+                wrapper.className = 'autocomplete-container waypoint';
+                wrapper.style.marginTop = '8px';
+                wrapper.innerHTML = `
+                    <label class="label-with-tooltip">Waypoint ${idx}:</label>
+                    <div>
+                        <input type="text" class="wp_search" placeholder="Start typing..." autocomplete="off">
+                        <input type="hidden" class="wp_id">
+                        <div class="wp_title_display" style="margin-top:0.25rem; font-size:0.9rem; color:var(--text-muted);"></div>
+                        <div class="wp_artist_display" style="margin-top:0.25rem; font-size:0.9rem; color:var(--text-muted);"></div>
+                        <div class="wp_album_display" style="margin-top:0.25rem; font-size:0.9rem; color:var(--text-muted);"></div>
+                        <div class="wp-autocomplete-results autocomplete-results hidden"></div>
+                    </div>
+                    <div style="margin-top:6px;"><button type="button" class="btn btn-danger btn-sm wp-remove">Remove</button></div>
+                `;
+
+                intermediateContainer.appendChild(wrapper);
+
+                const searchEl = wrapper.querySelector('.wp_search');
+                const idEl = wrapper.querySelector('.wp_id');
+                const titleEl = wrapper.querySelector('.wp_title_display');
+                const artistEl = wrapper.querySelector('.wp_artist_display');
+                const albumEl = wrapper.querySelector('.wp_album_display');
+                const resultsEl = wrapper.querySelector('.wp-autocomplete-results');
+
+                setupAutocomplete(searchEl, resultsEl, idEl, titleEl, artistEl, albumEl);
+
+                wrapper.querySelector('.wp-remove').addEventListener('click', () => {
+                    wrapper.remove();
+                });
+            };
+
+            addWaypointBtn.addEventListener('click', () => {
+                createWaypointElement();
+            });
 
             document.addEventListener('click', (e) => {
                 if (!e.target.closest('.autocomplete-container')) {
@@ -1025,7 +1074,37 @@
                         .then(r => r.ok ? r.json().catch(() => null) : null)
                         .catch(() => null);
 
-                    const response = await fetch(`{{ url_for('path_bp.find_path_endpoint') }}?${params}`);
+                    // Build ordered waypoints list: include start, any intermediate waypoints, then end
+                    const waypoints = [];
+                    if (startIsSong) waypoints.push({ type: 'song', id: startSongId });
+                    else if (startAnchor) waypoints.push({ type: 'anchor', anchor: startAnchor });
+                    else waypoints.push({ type: 'mood', mood: startMood });
+
+                    // collect intermediate song waypoints
+                    const wpNodes = intermediateContainer.querySelectorAll('.autocomplete-container.waypoint');
+                    for (const node of wpNodes) {
+                        const idInput = node.querySelector('.wp_id');
+                        const searchInput = node.querySelector('.wp_search');
+                        if (!idInput || !searchInput) continue;
+                        const vid = idInput.value;
+                        const q = searchInput.value.trim();
+                        if (!vid) {
+                            statusDiv.textContent = `Please select a valid song for waypoint: ${q || '(unspecified)'}`;
+                            statusDiv.className = 'status-error';
+                            return;
+                        }
+                        waypoints.push({ type: 'song', id: vid });
+                    }
+
+                    if (endIsSong) waypoints.push({ type: 'song', id: endSongId });
+                    else if (endAnchor) waypoints.push({ type: 'anchor', anchor: endAnchor });
+                    else waypoints.push({ type: 'mood', mood: endMood });
+
+                    const payload = { waypoints, max_steps: maxSteps, path_fix_size: pathFixSize, mood_pct: moodPct, steps_mode: 'per_leg', path_space: (startMode === 'lyrics' || endMode === 'lyrics') ? 'lyrics' : 'audio' };
+
+                    const response = await fetch(`{{ url_for('path_bp.find_path_multi') }}`, {
+                        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+                    });
                     if (!response.ok) {
                         let errorData;
                         try { errorData = await response.json(); }
